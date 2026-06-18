@@ -44,10 +44,17 @@ FIDELITY_SOLVED_THRESHOLD: float = 0.99
 # comparable magnitude, giving PPO a smooth, low-variance signal to climb.
 PROGRESS_SCALE: float = 5.0  # alpha: scales the dense distance-reduction reward
 STEP_PENALTY: float = -0.1  # beta: per-action penalty to discourage depth
-SUCCESS_BONUS: float = 10.0  # gamma: flat bonus for reaching the identity
+SUCCESS_BONUS: float = 10.0  # gamma: flat bonus for reaching the identity (flat mode)
 TOGGLE_PENALTY: float = -0.5  # delta: penalty for immediately undoing the prior
 #                               action (repeating a self-inverse gate is a no-op
 #                               loop, since M @ M = I for every gate in the set)
+
+# Goal-conditioned (DQN+HER) sparse reward, Markovian in the goals so HER can
+# recompute it for relabelled goals. The standard sparse {0, -1} gave the
+# strongest result (0.926 fidelity / 92% solved); a dense -log(distance) variant
+# was tried and regressed it to ~0.76 (reward hacking), so we keep sparse.
+GOAL_SUCCESS_REWARD: float = 0.0   # reward on reaching the desired goal
+GOAL_STEP_REWARD: float = -1.0     # reward on every non-goal step
 
 
 class QuantumCircuitEnv(gym.Env):
@@ -86,6 +93,7 @@ class QuantumCircuitEnv(gym.Env):
         target_mode: str = "reachable",
         target_min_gates: int = 2,
         target_max_gates: int = 3,
+        goal_conditioned: bool = False,
     ) -> None:
         super().__init__()
 
@@ -129,16 +137,32 @@ class QuantumCircuitEnv(gym.Env):
         self._action_matrices: list[np.ndarray] = self._build_action_matrices()
         self.action_space = spaces.Discrete(len(self._action_table))
 
-        # Observation packs the real and imaginary parts of the single running
-        # unitary. Entries of a unitary have magnitude <= 1, so parts lie in
-        # [-1, 1].
-        obs_size = 2 * (self.dim * self.dim)
-        self.observation_space = spaces.Box(
-            low=-1.0,
-            high=1.0,
-            shape=(obs_size,),
-            dtype=np.float32,
-        )
+        # An observation packs the real and imaginary parts of a dim x dim
+        # unitary (entries have magnitude <= 1, so parts lie in [-1, 1]).
+        self._goal_size: int = 2 * (self.dim * self.dim)
+        self._identity_flat: np.ndarray = self._flatten(self._identity)
+
+        # Two observation modes:
+        #   * flat (default)      : a single Box of the running unitary, for PPO.
+        #   * goal_conditioned     : a Dict {observation, achieved_goal,
+        #     desired_goal} required by Stable-Baselines3's HerReplayBuffer.
+        #     'achieved_goal' is the running unitary; 'desired_goal' is the unitary
+        #     to reach (the identity in inverse-to-identity mode, or a relabelled
+        #     goal injected by HER). The sparse reward is computed by
+        #     ``compute_reward`` so HER can recompute it for relabelled goals.
+        self.goal_conditioned: bool = bool(goal_conditioned)
+        if self.goal_conditioned:
+            box = spaces.Box(low=-1.0, high=1.0, shape=(self._goal_size,), dtype=np.float32)
+            self.observation_space = spaces.Dict(
+                {"observation": box, "achieved_goal": box, "desired_goal": box}
+            )
+        else:
+            self.observation_space = spaces.Box(
+                low=-1.0,
+                high=1.0,
+                shape=(self._goal_size,),
+                dtype=np.float32,
+            )
 
         # Episode state, fully (re)initialised in reset(). The running unitary
         # starts at the target and is driven toward the identity.
@@ -150,12 +174,13 @@ class QuantumCircuitEnv(gym.Env):
         self._last_distance: float = 0.0
 
         logger.debug(
-            "Initialised QuantumCircuitEnv(n_qubits=%d, max_steps=%d): "
-            "%d actions, observation size %d",
+            "Initialised QuantumCircuitEnv(n_qubits=%d, max_steps=%d, "
+            "goal_conditioned=%s): %d actions, goal vector size %d",
             self.n_qubits,
             self.max_steps,
+            self.goal_conditioned,
             self.action_space.n,
-            obs_size,
+            self._goal_size,
         )
 
     # ------------------------------------------------------------------
@@ -265,15 +290,22 @@ class QuantumCircuitEnv(gym.Env):
     # ------------------------------------------------------------------
     # Observation / metric helpers
     # ------------------------------------------------------------------
-    def _build_observation(self, running_unitary: np.ndarray) -> np.ndarray:
-        """Flatten the running unitary into the real-valued observation vector."""
-        obs = np.concatenate(
-            [
-                np.real(running_unitary).ravel(),
-                np.imag(running_unitary).ravel(),
-            ]
-        )
-        return obs.astype(np.float32)
+    def _flatten(self, matrix: np.ndarray) -> np.ndarray:
+        """Flatten a complex dim x dim matrix to ``[Re, Im]`` float32."""
+        return np.concatenate(
+            [np.real(matrix).ravel(), np.imag(matrix).ravel()]
+        ).astype(np.float32)
+
+    def _build_observation(self, running_unitary: np.ndarray):
+        """Return the observation for the current mode (flat array or goal Dict)."""
+        flat = self._flatten(running_unitary)
+        if not self.goal_conditioned:
+            return flat
+        return {
+            "observation": flat,
+            "achieved_goal": flat,
+            "desired_goal": self._identity_flat.copy(),
+        }
 
     def _identity_fidelity(self, running_unitary: np.ndarray) -> float:
         r"""Global-phase invariant fidelity of the running unitary to the identity.
@@ -285,6 +317,40 @@ class QuantumCircuitEnv(gym.Env):
     def _identity_distance(self, running_unitary: np.ndarray) -> float:
         """Frobenius distance of the running unitary to the identity."""
         return float(np.linalg.norm(running_unitary - self._identity))
+
+    def _unflatten_goals(self, flat: np.ndarray) -> np.ndarray:
+        """Inverse of :meth:`_flatten`, vectorised over a leading batch axis.
+
+        ``flat`` has shape ``(..., 2 * dim * dim)``; returns complex matrices of
+        shape ``(..., dim, dim)``.
+        """
+        flat = np.asarray(flat, dtype=np.float64)
+        half = self.dim * self.dim
+        real = flat[..., :half].reshape(*flat.shape[:-1], self.dim, self.dim)
+        imag = flat[..., half:].reshape(*flat.shape[:-1], self.dim, self.dim)
+        return real + 1j * imag
+
+    def compute_reward(self, achieved_goal, desired_goal, info=None):
+        """Sparse goal reward used by HER (must be Markovian in the goals).
+
+        Returns ``GOAL_SUCCESS_REWARD`` when the achieved unitary matches the
+        desired one to within ``FIDELITY_SOLVED_THRESHOLD`` (global-phase-invariant
+        gate fidelity), and ``GOAL_STEP_REWARD`` otherwise. Vectorised over a
+        leading batch axis so that Stable-Baselines3's :class:`HerReplayBuffer` can
+        recompute rewards for relabelled goals in batches.
+        """
+        a = self._unflatten_goals(achieved_goal)
+        d = self._unflatten_goals(desired_goal)
+        single = a.ndim == 2
+        if single:
+            a = a[None]
+            d = d[None]
+        # fidelity = | Tr(A^dagger D) | / dim, computed per batch element.
+        overlap = np.abs(np.sum(np.conj(a) * d, axis=(-2, -1))) / self.dim
+        reward = np.where(
+            overlap >= FIDELITY_SOLVED_THRESHOLD, GOAL_SUCCESS_REWARD, GOAL_STEP_REWARD
+        ).astype(np.float32)
+        return float(reward[0]) if single else reward
 
     # ------------------------------------------------------------------
     # Gymnasium API
@@ -371,34 +437,51 @@ class QuantumCircuitEnv(gym.Env):
         terminated = fidelity >= FIDELITY_SOLVED_THRESHOLD
         truncated = self._current_step >= self.max_steps
 
-        # Shaped reward: dense progress = reduction in distance-to-identity, a
-        # per-step depth penalty, and a large terminal bonus for reaching I.
-        # An extra penalty discourages immediately undoing the prior action:
-        # repeating a self-inverse gate (same action index) is a wasteful no-op
-        # loop. last_action is None on the first step, so nothing is penalised
-        # there.
         is_toggle = self.last_action is not None and action == self.last_action
-        toggle_penalty = TOGGLE_PENALTY if is_toggle else 0.0
-        progress_reward = PROGRESS_SCALE * (prev_distance - distance)
-        depth_penalty = STEP_PENALTY
-        reward = progress_reward + depth_penalty + toggle_penalty
-        if terminated:
-            reward += SUCCESS_BONUS
-
         # Remember this action for the next step's toggle check.
         self.last_action = action
 
-        info: dict[str, Any] = {
-            "fidelity": fidelity,
-            "distance": distance,
-            "prev_distance": prev_distance,
-            "progress_reward": progress_reward,
-            "depth_penalty": depth_penalty,
-            "toggle_penalty": toggle_penalty,
-            "is_toggle": is_toggle,
-            "step": self._current_step,
-            "gate": self._action_table[action],
-        }
+        if self.goal_conditioned:
+            # Sparse goal reward (Markovian in achieved/desired) so HER can
+            # relabel and recompute it. 0 on reaching the goal, -1 per step
+            # otherwise — the per-step penalty already encourages short circuits.
+            reward = self.compute_reward(
+                self._flatten(self._running_unitary), self._identity_flat, info=None
+            )
+            info: dict[str, Any] = {
+                "fidelity": fidelity,
+                "distance": distance,
+                "is_success": bool(terminated),
+                # Surface the sparse return under the names the reward-tracking
+                # callback expects, so the training curve still plots.
+                "progress_reward": float(reward),
+                "depth_penalty": 0.0,
+                "step": self._current_step,
+                "gate": self._action_table[action],
+            }
+        else:
+            # Shaped reward: dense progress = reduction in distance-to-identity, a
+            # per-step depth penalty, a terminal bonus for reaching I, and an
+            # anti-toggle penalty for immediately undoing the prior action
+            # (repeating a self-inverse gate is a wasteful no-op loop).
+            toggle_penalty = TOGGLE_PENALTY if is_toggle else 0.0
+            progress_reward = PROGRESS_SCALE * (prev_distance - distance)
+            depth_penalty = STEP_PENALTY
+            reward = progress_reward + depth_penalty + toggle_penalty
+            if terminated:
+                reward += SUCCESS_BONUS
+
+            info = {
+                "fidelity": fidelity,
+                "distance": distance,
+                "prev_distance": prev_distance,
+                "progress_reward": progress_reward,
+                "depth_penalty": depth_penalty,
+                "toggle_penalty": toggle_penalty,
+                "is_toggle": is_toggle,
+                "step": self._current_step,
+                "gate": self._action_table[action],
+            }
 
         logger.debug(
             "step(action=%d -> %s): F_to_I=%.4f, d_to_I=%.4f (dd=%+.4f), "
